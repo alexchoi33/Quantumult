@@ -223,7 +223,7 @@ function removeSearch(e) {
     if (e.items) {
         var t, a = [];
         for (t of e.items) "feed" == t.category ? isAd(t.data) || (t.data?.page_info?.video_limit && delete t.data.page_info.video_limit, a.push(t)) : "group" == t.category ? "guess" !== t.header?.type && (t.items = t.items.filter(e => (void 0 === e.data?.card_type || 17 === e.data?.card_type || 10 === e.data?.card_type) && "广告" !== e.data?.content_auth_info?.content_auth_title), 0 < t.items.length) && a.push(t) : checkSearchWindow(t) || a.push(t);
-        e.items = a, e.loadedInfo && (e.loadedInfo.searchBarContent = [], delete e.loadedInfo.headerBack), log("remove_search success")
+        e.items = a; if (e.loadedInfo) { e.loadedInfo.searchBarContent = []; delete e.loadedInfo.headerBack; } log("remove_search success")
     }
     return e
 }
