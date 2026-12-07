@@ -3,19 +3,20 @@
  Google 搜索人机验证解决方案
  Quantumult X 优化版
 
- 基于 alexchoi33 / NobyDa
+ 基于 NobyDa / alexchoi33
 
  优化内容：
  1. 固定指定 Google 策略组
  2. 自动递归展开嵌套策略组
  3. 节点去重
- 4. 最多5个节点并发测试
+ 4. 最多10个节点并发测试
  5. 首个 HTTP 200 响应胜出
  6. 记录上次成功节点
  7. 优先测试上次成功节点
- 8. 增加跨执行锁，防止重复扫描
- 9. 全部失败后冷却10秒
- 10. 保留原始响应作为失败回退
+ 8. 增加跨执行锁
+ 9. 成功后冷却5秒
+ 10. 全部失败后冷却10秒
+ 11. 保留原始响应作为失败回退
 ********************************/
 
 const $ = new NobyDa_Tools();
@@ -24,90 +25,113 @@ const $ = new NobyDa_Tools();
 // 基础配置
 // ==============================
 
-// 指定策略组
 const TARGET_GROUPS = [
     'Google'
 ];
 
-// 最大并发测试节点数量
-const MAX_NODES = 5;
+// 最大并发节点数量
+const MAX_NODES = 10;
 
-// 全部失败冷却时间
+// 成功后冷却时间
+const SUCCESS_COOLDOWN = 5000;
+
+// 全部失败后冷却时间
 const COOLDOWN = 10000;
 
-// 执行锁有效时间
+// 执行锁超时
 const LOCK_TIMEOUT = 30000;
 
-// 持久化数据 Key
+// 持久化 Key
 const LOCK_KEY = 'Google_Test_Lock';
 const FAIL_KEY = 'Google_Test_Cooldown';
+const SUCCESS_KEY = 'Google_Test_Success_Cooldown';
 const LAST_NODE_KEY = 'Google_Last_Success_Node';
 
+// 默认返回原始响应
+$.ret = $response;
+
 // ==============================
-// 偏好设置读写
+// 持久化数据操作
 // ==============================
 
 const getPref = key => {
-    return $.isQuanX ? $prefs.valueForKey(key) : null;
+    return $prefs.valueForKey(key);
 };
 
 const setPref = (value, key) => {
-    if ($.isQuanX) {
-        $prefs.setValueForKey(String(value), key);
-    }
+    $prefs.setValueForKey(String(value), key);
 };
 
 const removePref = key => {
-    if ($.isQuanX) {
-        $prefs.removeValueForKey(key);
-    }
+    $prefs.removeValueForKey(key);
 };
 
 // ==============================
-// 获取 HTTP 状态码
+// 状态码识别
 // ==============================
 
 const getStatus = response => {
     const raw = response.status || response.statusCode;
     const match = String(raw).match(/\b\d{3}\b/);
-    return match ? Number(match[0]) : Number(raw);
+
+    return match
+        ? Number(match[0])
+        : Number(raw);
 };
 
 // ==============================
 // 主程序
 // ==============================
 
-!(async () => {
+let lockToken = null;
+
+(async () => {
 
     const original = $response;
 
-    // 原始请求已经成功，直接返回
+    // 原始响应已经成功，直接返回
     if (getStatus(original) === 200) {
-        $done(original);
         return;
     }
 
     const now = Date.now();
 
     // ==============================
-    // 检查失败冷却
+    // 1. 检查失败冷却
     // ==============================
 
-    const cooldownUntil = Number(
+    const failCooldown = Number(
         getPref(FAIL_KEY) || 0
     );
 
-    if (cooldownUntil > now) {
+    if (failCooldown > now) {
+
         console.log(
-            '[INFO]: Google test cooldown'
+            '[INFO]: Google failure cooldown'
         );
 
-        $done(original);
         return;
     }
 
     // ==============================
-    // 检查重复执行锁
+    // 2. 检查成功冷却
+    // ==============================
+
+    const successCooldown = Number(
+        getPref(SUCCESS_KEY) || 0
+    );
+
+    if (successCooldown > now) {
+
+        console.log(
+            '[INFO]: Google success cooldown'
+        );
+
+        return;
+    }
+
+    // ==============================
+    // 3. 检查执行锁
     // ==============================
 
     let oldLock = {};
@@ -121,34 +145,29 @@ const getStatus = response => {
     }
 
     if (oldLock.expires > now) {
+
         console.log(
             '[INFO]: Google test already running'
         );
 
-        $done(original);
         return;
     }
 
     // 创建本轮执行锁
-    const lockToken =
-        `${now}_${Math.random()}`;
-
-    const lockData = {
-        token: lockToken,
-        expires: now + LOCK_TIMEOUT
-    };
+    lockToken = `${now}_${Math.random()}`;
 
     setPref(
-        JSON.stringify(lockData),
+        JSON.stringify({
+            token: lockToken,
+            expires: now + LOCK_TIMEOUT
+        }),
         LOCK_KEY
     );
-
-    let output = original;
 
     try {
 
         // ==============================
-        // 获取策略组
+        // 4. 获取策略组
         // ==============================
 
         const req = JSON.parse(
@@ -162,7 +181,7 @@ const getStatus = response => {
         let selected = [];
 
         // ==============================
-        // 递归展开指定策略组
+        // 5. 递归展开指定策略组
         // ==============================
 
         if ($.isQuanX) {
@@ -191,12 +210,12 @@ const getStatus = response => {
                 );
             };
 
-            // 只获取指定策略组内节点
             selected = [
                 ...new Set(
                     TARGET_GROUPS.flatMap(name => {
 
                         if (!groups[name]) {
+
                             console.log(
                                 `[WARN]: Group "${name}" not found`
                             );
@@ -215,6 +234,7 @@ const getStatus = response => {
 
         } else {
 
+            // 非 QX 环境保留原版筛选机制
             selected = [
                 ...policy.group,
                 ...policy.proxy
@@ -222,11 +242,12 @@ const getStatus = response => {
         }
 
         // ==============================
-        // 节点去重及上次成功节点优先
+        // 6. 节点去重及优先级
         // ==============================
 
         selected = [...new Set(selected)];
 
+        // 获取上次成功节点
         const lastNode = getPref(
             LAST_NODE_KEY
         );
@@ -236,7 +257,7 @@ const getStatus = response => {
             () => Math.random() - 0.5
         );
 
-        // 上次成功节点排在第一位
+        // 上次成功节点优先
         if (
             lastNode &&
             selected.includes(lastNode)
@@ -254,7 +275,7 @@ const getStatus = response => {
             );
         }
 
-        // 最多测试5个节点
+        // 最多选择10个节点
         selected = selected.slice(
             0,
             MAX_NODES
@@ -265,13 +286,14 @@ const getStatus = response => {
         );
 
         if (!selected.length) {
+
             throw new Error(
                 'No available nodes in specified groups'
             );
         }
 
         // ==============================
-        // 并发测试节点
+        // 7. 并发测试节点
         // ==============================
 
         const method = (
@@ -284,12 +306,12 @@ const getStatus = response => {
 
                 new Promise((resolve, reject) => {
 
-                    // 每个节点使用独立请求头
+                    // 每个节点独立请求头
                     const headers = {
                         ...(req.headers || {})
                     };
 
-                    // 保留原来的随机 Cookie 处理
+                    // 保留原版随机 Cookie 处理
                     if (headers['User-Agent']) {
                         headers.Cookie =
                             `${Math.random()}`;
@@ -379,15 +401,21 @@ const getStatus = response => {
         );
 
         // ==============================
-        // 测试成功
+        // 8. 测试成功
         // ==============================
 
-        output = result.body;
+        $.ret = result.body;
 
-        // 记录成功节点名称
+        // 记录成功节点
         setPref(
             result.policy,
             LAST_NODE_KEY
+        );
+
+        // 成功后冷却5秒
+        setPref(
+            Date.now() + SUCCESS_COOLDOWN,
+            SUCCESS_KEY
         );
 
         // 清除失败冷却
@@ -400,26 +428,26 @@ const getStatus = response => {
     } catch (error) {
 
         // ==============================
-        // 全部测试失败
+        // 9. 全部测试失败
         // ==============================
 
         console.log(
             `[ERROR]: ${error.message || error}`
         );
 
-        // 进入10秒冷却
+        // 失败后冷却10秒
         setPref(
             Date.now() + COOLDOWN,
             FAIL_KEY
         );
 
         // 保留原始响应
-        output = original;
+        $.ret = original;
 
     } finally {
 
         // ==============================
-        // 释放执行锁
+        // 10. 释放执行锁
         // ==============================
 
         let currentLock = {};
@@ -436,19 +464,26 @@ const getStatus = response => {
         if (
             currentLock.token === lockToken
         ) {
+
             removePref(LOCK_KEY);
+
         }
+
     }
 
-    $done(output);
+})()
 
-})().catch(error => {
+.catch(error => {
 
     console.log(
         `[ERROR]: ${error.message || error}`
     );
 
-    $done($response);
+})
+
+.finally(() => {
+
+    $done($.ret);
 
 });
 
@@ -502,9 +537,11 @@ function NobyDa_Tools() {
                             }).then(r => {
 
                                 resolve({
+
                                     status: r.statusCode,
                                     headers: r.headers,
                                     body: r.body
+
                                 });
 
                             }, e => reject(e.error));
@@ -535,12 +572,14 @@ function NobyDa_Tools() {
                                     } else {
 
                                         resolve({
+
                                             status:
                                                 r.status ||
                                                 r.statusCode,
 
                                             headers: r.headers,
                                             body: b
+
                                         });
                                     }
                                 }
@@ -567,8 +606,10 @@ function NobyDa_Tools() {
                     'v1/policies',
                     null,
                     v => r({
+
                         proxy: v.proxies,
                         group: v['policy-groups']
+
                     })
                 );
 
