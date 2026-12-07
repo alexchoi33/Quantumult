@@ -1,22 +1,20 @@
-
 /********************************
  Google 搜索人机验证解决方案
  Quantumult X 优化版
-
- 基于 NobyDa / alexchoi33
 
  优化内容：
  1. 固定指定 Google 策略组
  2. 自动递归展开嵌套策略组
  3. 节点去重
- 4. 最多10个节点并发测试
- 5. 首个 HTTP 200 响应胜出
- 6. 记录上次成功节点
- 7. 优先测试上次成功节点
- 8. 增加跨执行锁
- 9. 成功后冷却5秒
- 10. 全部失败后冷却10秒
- 11. 保留原始响应作为失败回退
+ 4. 最多测试10个节点
+ 5. 上次成功节点先单独测试
+ 6. 只有 HTTP 200 且非 CAPTCHA 响应才算成功
+ 7. 上次成功节点失败后，其余节点并发测试
+ 8. 记录上次真正成功节点
+ 9. 增加跨执行锁
+ 10. 成功后冷却5秒
+ 11. 全部失败后冷却10秒
+ 12. 保留原始响应作为失败回退
 ********************************/
 
 const $ = new NobyDa_Tools();
@@ -29,7 +27,7 @@ const TARGET_GROUPS = [
     'Google'
 ];
 
-// 最大并发节点数量
+// 最多测试的节点数量
 const MAX_NODES = 10;
 
 // 成功后冷却时间
@@ -54,9 +52,7 @@ $.ret = $response;
 // 持久化数据操作
 // ==============================
 
-const getPref = key => {
-    return $prefs.valueForKey(key);
-};
+const getPref = key => $prefs.valueForKey(key);
 
 const setPref = (value, key) => {
     $prefs.setValueForKey(String(value), key);
@@ -73,10 +69,49 @@ const removePref = key => {
 const getStatus = response => {
     const raw = response.status || response.statusCode;
     const match = String(raw).match(/\b\d{3}\b/);
+    return match ? Number(match[0]) : Number(raw);
+};
 
-    return match
-        ? Number(match[0])
-        : Number(raw);
+// ==============================
+// Google CAPTCHA 内容识别
+// ==============================
+
+const isCaptchaResponse = response => {
+    const body = String(
+        response && response.body != null
+            ? response.body
+            : ''
+    ).toLowerCase();
+
+    const headers = response && response.headers
+        ? JSON.stringify(response.headers).toLowerCase()
+        : '';
+
+    // Google 人机验证页面常见特征
+    const captchaPatterns = [
+        /\/sorry(?:\/|[?])/i,
+        /unusual traffic/i,
+        /our systems have detected unusual traffic/i,
+        /automated queries/i,
+        /detected unusual traffic from your computer network/i,
+        /g-recaptcha/i,
+        /recaptcha\/api/i,
+        /google\.com\/recaptcha/i,
+        /captcha-form/i,
+        /id=["']captcha["']/i,
+        /name=["']captcha["']/i
+    ];
+
+    if (captchaPatterns.some(pattern => pattern.test(body))) {
+        return true;
+    }
+
+    // 部分验证响应会在跳转地址或响应头中留下 /sorry/ 特征
+    if (/\/sorry(?:\/|[?])/i.test(headers)) {
+        return true;
+    }
+
+    return false;
 };
 
 // ==============================
@@ -89,9 +124,14 @@ let lockToken = null;
 
     const original = $response;
 
-    // 原始响应已经成功，直接返回
-    if (getStatus(original) === 200) {
+    // 原始响应只有在 HTTP 200 且不是 CAPTCHA 时才直接返回
+    // Google 的人机验证页面也可能返回 HTTP 200，因此必须检查正文
+    if (getStatus(original) === 200 && !isCaptchaResponse(original)) {
         return;
+    }
+
+    if (getStatus(original) === 200 && isCaptchaResponse(original)) {
+        console.log('[INFO]: Original response HTTP 200 but CAPTCHA');
     }
 
     const now = Date.now();
@@ -100,16 +140,10 @@ let lockToken = null;
     // 1. 检查失败冷却
     // ==============================
 
-    const failCooldown = Number(
-        getPref(FAIL_KEY) || 0
-    );
+    const failCooldown = Number(getPref(FAIL_KEY) || 0);
 
     if (failCooldown > now) {
-
-        console.log(
-            '[INFO]: Google failure cooldown'
-        );
-
+        console.log('[INFO]: Google failure cooldown');
         return;
     }
 
@@ -117,16 +151,10 @@ let lockToken = null;
     // 2. 检查成功冷却
     // ==============================
 
-    const successCooldown = Number(
-        getPref(SUCCESS_KEY) || 0
-    );
+    const successCooldown = Number(getPref(SUCCESS_KEY) || 0);
 
     if (successCooldown > now) {
-
-        console.log(
-            '[INFO]: Google success cooldown'
-        );
-
+        console.log('[INFO]: Google success cooldown');
         return;
     }
 
@@ -137,19 +165,13 @@ let lockToken = null;
     let oldLock = {};
 
     try {
-        oldLock = JSON.parse(
-            getPref(LOCK_KEY) || '{}'
-        );
+        oldLock = JSON.parse(getPref(LOCK_KEY) || '{}');
     } catch (e) {
         oldLock = {};
     }
 
     if (oldLock.expires > now) {
-
-        console.log(
-            '[INFO]: Google test already running'
-        );
-
+        console.log('[INFO]: Google test already running');
         return;
     }
 
@@ -167,15 +189,11 @@ let lockToken = null;
     try {
 
         // ==============================
-        // 4. 获取策略组
+        // 4. 获取请求与策略组
         // ==============================
 
-        const req = JSON.parse(
-            JSON.stringify($request)
-        );
-
+        const req = JSON.parse(JSON.stringify($request));
         const policy = await $.policy();
-
         const groups = policy.groups || {};
 
         let selected = [];
@@ -186,11 +204,7 @@ let lockToken = null;
 
         if ($.isQuanX) {
 
-            const expandGroup = (
-                name,
-                path = []
-            ) => {
-
+            const expandGroup = (name, path = []) => {
                 const group = groups[name];
 
                 // 具体节点
@@ -199,27 +213,18 @@ let lockToken = null;
                 // 防止循环嵌套
                 if (path.includes(name)) return [];
 
-                const candidates =
-                    group.candidates || [];
+                const candidates = group.candidates || [];
 
                 return candidates.flatMap(n =>
-                    expandGroup(
-                        n,
-                        [...path, name]
-                    )
+                    expandGroup(n, [...path, name])
                 );
             };
 
             selected = [
                 ...new Set(
                     TARGET_GROUPS.flatMap(name => {
-
                         if (!groups[name]) {
-
-                            console.log(
-                                `[WARN]: Group "${name}" not found`
-                            );
-
+                            console.log(`[WARN]: Group "${name}" not found`);
                             return [];
                         }
 
@@ -228,7 +233,7 @@ let lockToken = null;
                 )
             ].filter(n =>
                 n &&
-                !['direct', 'proxy', 'reject'].includes(n) &&
+                !['direct', 'proxy', 'reject'].includes(String(n).toLowerCase()) &&
                 !groups[n]
             );
 
@@ -242,204 +247,181 @@ let lockToken = null;
         }
 
         // ==============================
-        // 6. 节点去重及优先级
+        // 6. 节点去重与优先级
         // ==============================
 
         selected = [...new Set(selected)];
 
-        // 获取上次成功节点
-        const lastNode = getPref(
-            LAST_NODE_KEY
-        );
+        const lastNode = getPref(LAST_NODE_KEY);
 
-        // 随机排列
-        selected.sort(
-            () => Math.random() - 0.5
-        );
+        // 随机排列，避免每轮固定顺序
+        selected.sort(() => Math.random() - 0.5);
 
-        // 上次成功节点优先
-        if (
-            lastNode &&
-            selected.includes(lastNode)
-        ) {
-
+        // 将上次成功节点放到首位
+        if (lastNode && selected.includes(lastNode)) {
             selected = [
                 lastNode,
-                ...selected.filter(
-                    n => n !== lastNode
-                )
+                ...selected.filter(n => n !== lastNode)
             ];
 
-            console.log(
-                `[INFO]: Last successful node: ${lastNode}`
-            );
+            console.log(`[INFO]: Last successful node: ${lastNode}`);
         }
 
-        // 最多选择10个节点
-        selected = selected.slice(
-            0,
-            MAX_NODES
-        );
+        // 最多保留10个节点
+        selected = selected.slice(0, MAX_NODES);
 
         console.log(
             `[INFO]: Selected nodes:\n${JSON.stringify(selected, null, 2)}`
         );
 
         if (!selected.length) {
-
-            throw new Error(
-                'No available nodes in specified groups'
-            );
+            throw new Error('No available nodes in specified groups');
         }
 
         // ==============================
-        // 7. 并发测试节点
+        // 7. 单节点测试函数
         // ==============================
 
-        const method = (
-            req.method || 'GET'
-        ).toLowerCase();
+        const method = (req.method || 'GET').toLowerCase();
 
-        const result = await Promise.any(
+        const testNode = node => {
+            return $.http[method]({
 
-            selected.map(node =>
+                ...req,
 
-                new Promise((resolve, reject) => {
+                policy: node,
+                node: node,
 
-                    // 每个节点独立请求头
+                opts: {
+                    ...(req.opts || {}),
+                    policy: node
+                },
+
+                headers: (() => {
                     const headers = {
                         ...(req.headers || {})
                     };
 
                     // 保留原版随机 Cookie 处理
                     if (headers['User-Agent']) {
-                        headers.Cookie =
-                            `${Math.random()}`;
+                        headers.Cookie = `${Math.random()}`;
                     }
 
                     if (headers['user-agent']) {
-                        headers.cookie =
-                            `${Math.random()}`;
+                        headers.cookie = `${Math.random()}`;
                     }
 
-                    $.http[method]({
+                    return headers;
+                })()
 
-                        ...req,
+            }).then(response => {
 
-                        policy: node,
-                        node: node,
+                const status = getStatus(response);
 
-                        opts: {
-                            ...(req.opts || {}),
-                            policy: node
-                        },
+                if (status !== 200) {
+                    console.log(`[INFO]: Policy "${node}" HTTP ${status}`);
+                    throw new Error(`${node}: HTTP ${status}`);
+                }
 
-                        headers
+                // HTTP 200 也必须检查响应正文，避免把 CAPTCHA 页面当成胜出响应
+                if (isCaptchaResponse(response)) {
+                    console.log(`[INFO]: Policy "${node}" HTTP 200 but CAPTCHA`);
+                    throw new Error(`${node}: HTTP 200 CAPTCHA`);
+                }
 
-                    }).then(response => {
+                console.log(`[INFO]: Policy "${node}" HTTP 200, valid response`);
 
-                        const status = getStatus(
-                            response
-                        );
+                return {
+                    policy: node,
+                    response: {
+                        ...response,
+                        status: $.isQuanX ? 'HTTP/1.1 200' : 200
+                    }
+                };
 
-                        // HTTP 200：节点胜出
-                        if (status === 200) {
-
-                            resolve({
-
-                                policy: node,
-
-                                body: {
-                                    ...response,
-
-                                    status: $.isQuanX
-                                        ? 'HTTP/1.1 200'
-                                        : 200
-                                }
-
-                            });
-
-                        } else if (status === 429) {
-
-                            console.log(
-                                `[INFO]: Policy "${node}" need CAPTCHA`
-                            );
-
-                            reject(
-                                new Error(
-                                    `${node}: CAPTCHA`
-                                )
-                            );
-
-                        } else {
-
-                            console.log(
-                                `[INFO]: Policy "${node}" HTTP ${status}`
-                            );
-
-                            reject(
-                                new Error(
-                                    `${node}: HTTP ${status}`
-                                )
-                            );
-                        }
-
-                    }).catch(error => {
-
-                        console.log(
-                            `[ERROR]: ${node}: ${error}`
-                        );
-
-                        reject(error);
-
-                    });
-
-                })
-
-            )
-
-        );
+            }).catch(error => {
+                console.log(`[ERROR]: ${node}: ${error}`);
+                throw error;
+            });
+        };
 
         // ==============================
-        // 8. 测试成功
+        // 8. 上次成功节点先单独测试
         // ==============================
 
-        $.ret = result.body;
+        let result = null;
 
-        // 记录成功节点
-        setPref(
-            result.policy,
-            LAST_NODE_KEY
-        );
+        const hasLastNode =
+            lastNode &&
+            selected.includes(lastNode);
+
+        if (hasLastNode) {
+
+            console.log(`[INFO]: Testing last successful node first: ${lastNode}`);
+
+            try {
+                // 这里必须 await：上次成功节点完成前，不启动其他节点
+                result = await testNode(lastNode);
+
+                console.log(`[INFO]: Last successful node passed: ${lastNode}`);
+
+            } catch (error) {
+                console.log(
+                    `[INFO]: Last successful node failed, testing remaining nodes`
+                );
+            }
+        }
+
+        // ==============================
+        // 9. 上次成功节点失败后，并发测试其他节点
+        // ==============================
+
+        if (!result) {
+
+            const fallbackNodes = hasLastNode
+                ? selected.filter(node => node !== lastNode)
+                : selected;
+
+            if (!fallbackNodes.length) {
+                throw new Error('No remaining nodes to test');
+            }
+
+            console.log(
+                `[INFO]: Concurrent fallback nodes:\n${JSON.stringify(fallbackNodes, null, 2)}`
+            );
+
+            result = await Promise.any(
+                fallbackNodes.map(node => testNode(node))
+            );
+        }
+
+        // ==============================
+        // 10. 测试成功
+        // ==============================
+
+        $.ret = result.response;
+
+        // 只记录通过内容校验的节点
+        setPref(result.policy, LAST_NODE_KEY);
 
         // 成功后冷却5秒
-        setPref(
-            Date.now() + SUCCESS_COOLDOWN,
-            SUCCESS_KEY
-        );
+        setPref(Date.now() + SUCCESS_COOLDOWN, SUCCESS_KEY);
 
         // 清除失败冷却
         removePref(FAIL_KEY);
 
-        console.log(
-            `[INFO]: Winning node: ${result.policy}`
-        );
+        console.log(`[INFO]: Winning node: ${result.policy}`);
 
     } catch (error) {
 
         // ==============================
-        // 9. 全部测试失败
+        // 11. 全部测试失败
         // ==============================
 
-        console.log(
-            `[ERROR]: ${error.message || error}`
-        );
+        console.log(`[ERROR]: ${error.message || error}`);
 
         // 失败后冷却10秒
-        setPref(
-            Date.now() + COOLDOWN,
-            FAIL_KEY
-        );
+        setPref(Date.now() + COOLDOWN, FAIL_KEY);
 
         // 保留原始响应
         $.ret = original;
@@ -447,44 +429,31 @@ let lockToken = null;
     } finally {
 
         // ==============================
-        // 10. 释放执行锁
+        // 12. 释放执行锁
         // ==============================
 
         let currentLock = {};
 
         try {
-            currentLock = JSON.parse(
-                getPref(LOCK_KEY) || '{}'
-            );
+            currentLock = JSON.parse(getPref(LOCK_KEY) || '{}');
         } catch (e) {
             currentLock = {};
         }
 
         // 只释放自己创建的锁
-        if (
-            currentLock.token === lockToken
-        ) {
-
+        if (currentLock.token === lockToken) {
             removePref(LOCK_KEY);
-
         }
-
     }
 
 })()
 
 .catch(error => {
-
-    console.log(
-        `[ERROR]: ${error.message || error}`
-    );
-
+    console.log(`[ERROR]: ${error.message || error}`);
 })
 
 .finally(() => {
-
     $done($.ret);
-
 });
 
 
@@ -639,6 +608,7 @@ function NobyDa_Tools() {
                                 ])
 
                             ], [])
+
                             .filter(v =>
                                 !groups[v] &&
                                 ![
